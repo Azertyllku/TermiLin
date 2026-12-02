@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Terminal Web + IA</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css" />
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #0d1117;
+      overflow: hidden;
+    }
+    #terminal {
+      position: fixed;
+      inset: 0;
+      padding: 8px;
+      box-sizing: border-box;
+    }
+  </style>
+</head>
+<body>
+  <div id="terminal"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
+  <script src="/socket.io/socket.io.js"></script>
+
+  <script>
+    (function () {
+      // ---------- Terminal Xterm.js (thème sombre) ----------
+      const term = new Terminal({
+        cursorBlink: true,
+        fontSize: 15,
+        fontFamily: 'Menlo, Consolas, "DejaVu Sans Mono", monospace',
+        scrollback: 5000,
+        theme: {
+          background: '#0d1117',
+          foreground: '#c9d1d9',
+          cursor: '#58a6ff',
+          selectionBackground: '#264f78',
+          black: '#484f58',
+          red: '#ff7b72',
+          green: '#3fb950',
+          yellow: '#d29922',
+          blue: '#58a6ff',
+          magenta: '#bc8cff',
+          cyan: '#39c5cf',
+          white: '#b1bac4'
+        }
+      });
+      const fitAddon = new FitAddon.FitAddon();
+      term.loadAddon(fitAddon);
+      term.open(document.getElementById('terminal'));
+      fitAddon.fit();
+      term.focus();
+
+      // ---------- Token d'accès ----------
+      // Optionnel : https://.../?token=XXXX (le token est retiré de l'URL aussitôt)
+      const urlToken = new URLSearchParams(location.search).get('token');
+      if (urlToken) {
+        sessionStorage.setItem('term_token', urlToken);
+        history.replaceState(null, '', location.pathname);
+      }
+
+      function getToken() {
+        let token = sessionStorage.getItem('term_token');
+        if (!token) {
+          token = window.prompt("Token d'accès au terminal :") || '';
+          sessionStorage.setItem('term_token', token);
+        }
+        return token;
+      }
+
+      // ---------- Connexion WebSocket ----------
+      let authFailures = 0;
+      const socket = io({
+        auth: function (cb) { cb({ token: getToken() }); }
+      });
+
+      socket.on('connect', function () {
+        authFailures = 0;
+        fitAddon.fit();
+        socket.emit('start', { cols: term.cols, rows: term.rows });
+        term.focus();
+      });
+
+      socket.on('output', function (data) { term.write(data); });
+
+      socket.on('connect_error', function (err) {
+        if (err.message === 'unauthorized') {
+          sessionStorage.removeItem('term_token');
+          authFailures += 1;
+          if (authFailures >= 3) {
+            term.writeln('\r\n\x1b[31m✖ Trop de tokens invalides. Recharge la page (F5).\x1b[0m');
+            return;
+          }
+          term.writeln('\r\n\x1b[31m✖ Token invalide.\x1b[0m');
+          setTimeout(function () { socket.connect(); }, 300);
+        } else {
+          term.writeln('\r\n\x1b[33m[connexion impossible : ' + err.message + ']\x1b[0m');
+        }
+      });
+
+      socket.on('disconnect', function (reason) {
+        term.writeln('\r\n\x1b[33m[déconnecté : ' + reason + ']\x1b[0m');
+      });
+
+      // ---------- Clavier -> serveur ----------
+      term.onData(function (data) {
+        if (socket.connected) socket.emit('input', data);
+      });
+
+      // ---------- Redimensionnement ----------
+      function resize() {
+        fitAddon.fit();
+        if (socket.connected) socket.emit('resize', { cols: term.cols, rows: term.rows });
+      }
+      window.addEventListener('resize', resize);
+    })();
+  </script>
+</body>
+</html>
