@@ -11,12 +11,14 @@ Un terminal Linux accessible depuis le navigateur, avec un **agent IA intégré*
 
 ```
 TermiLin/
-├── .env.example      # modèle de configuration (copier en .env)
+├── .env.example        # modèle de configuration (copier en .env)
 ├── .gitignore
 ├── package.json
-├── server.js         # PTY Bash, WebSocket, interception « ai », appel Ollama
+├── server.js           # PTY Bash, WebSocket, interception « ai », appel Ollama
+├── scripts/
+│   └── gen-token.js    # npm run token : génère un token valide dans .env
 └── public/
-    └── index.html    # interface Xterm.js
+    └── index.html      # interface Xterm.js + écran de connexion
 ```
 
 ## Installation (dans un Codespace)
@@ -44,13 +46,13 @@ npm install
 
 `node-pty` se compile à l'installation. Si ça échoue : `sudo apt-get install -y build-essential python3`.
 
-### 3. Configurer le token
+### 3. Générer le token
 
 ```bash
-cp .env.example .env
-sed -i "s/^TERMINAL_TOKEN=.*/TERMINAL_TOKEN=$(openssl rand -hex 24)/" .env
-cat .env   # copie la valeur de TERMINAL_TOKEN
+npm run token
 ```
+
+La commande écrit un token aléatoire (48 caractères) directement dans `.env` et l'affiche. Plus besoin de copier-coller depuis un fichier : tu n'as qu'à coller la valeur affichée dans le navigateur.
 
 Le serveur refuse de démarrer sans `TERMINAL_TOKEN` (12 caractères minimum).
 
@@ -60,12 +62,19 @@ Le serveur refuse de démarrer sans `TERMINAL_TOKEN` (12 caractères minimum).
 npm start
 ```
 
+Au démarrage, le serveur affiche la source du token, sa longueur et une empreinte :
+
+```
+[token] source : fichier /workspaces/TermiLin/.env
+[token] 48 caractères, forme 3fa…9c1, empreinte 1a2b3c4d
+```
+
 ### 5. Ouvrir dans le navigateur (onglet « Ports »)
 
 1. Dans VS Code (Codespaces), ouvre l'onglet **PORTS**.
 2. Le port **3000** apparaît automatiquement (sinon : *Forward a Port* → `3000`).
 3. Laisse la visibilité sur **Private**. Ne mets **jamais** Public : ce terminal donne un accès complet au Codespace.
-4. Clique sur l'icône globe (*Open in Browser*) ou ouvre `https://<nom>-3000.app.github.dev`, puis saisis ton token.
+4. Clique sur l'icône globe (*Open in Browser*) ou ouvre `https://<nom>-3000.app.github.dev`, puis colle ton token dans l'écran de connexion.
 
 ## Utilisation
 
@@ -77,6 +86,22 @@ ai comment afficher mon adresse ip en linux ?
 ```
 
 La réponse de l'IA s'affiche en cyan, en streaming. **Ctrl+C** interrompt une réponse en cours.
+
+## Le token est refusé ? Checklist
+
+L'écran de connexion indique la cause (longueur incorrecte, ou valeur différente), et le serveur affiche une ligne `[auth] refusé ...` avec les longueurs et empreintes reçues/attendues.
+
+1. **Un ancien serveur tourne encore** (cause n°1). Il garde l'ancien token en mémoire. Au démarrage, `npm start` affiche alors `EADDRINUSE`. Arrête tout puis relance :
+   ```bash
+   pkill -f "node server.js"
+   npm start
+   ```
+2. **Le token a été régénéré sans redémarrer le serveur.** Après chaque `npm run token` ou modification de `.env`, il faut redémarrer (Ctrl+C puis `npm start`).
+3. **Plusieurs tokens générés.** Chaque exécution de `npm run token` en crée un nouveau : seul le dernier est valable. Utilise celui affiché par la dernière exécution (ou `cat .env`).
+4. **Copier-coller imparfait** (espace, retour à la ligne, caractère perdu). Les espaces, retours et caractères invisibles sont retirés automatiquement ; si la longueur est fausse, le message te le dit. Coche « Afficher le token » pour vérifier.
+5. **Un `TERMINAL_TOKEN` existe déjà dans l'environnement** (secret Codespaces, `export`...). Le fichier `.env` est désormais prioritaire, et `[token] source` indique d'où vient la valeur utilisée.
+6. **`.env` introuvable** (mauvais dossier, fichier non créé). Le serveur le dit au démarrage ; relance `npm run token` depuis le dossier du projet.
+7. **Token mis en cache dans l'onglet.** Il est effacé automatiquement dès qu'il est refusé ; sinon, ferme l'onglet et rouvre l'adresse du port.
 
 ## Fonctionnement de l'interception
 
@@ -91,12 +116,11 @@ La réponse de l'IA s'affiche en cyan, en streaming. **Ctrl+C** interrompt une r
 - Un Codespace s'endort après environ 30 min d'inactivité : relance `nohup ollama serve > ~/ollama.log 2>&1 &` puis `npm start`.
 - Toute personne qui possède le token exécute des commandes sur ton Codespace : garde-le secret.
 
-## Dépannage
+## Autres problèmes
 
 | Problème | Solution |
 |---|---|
 | `[Erreur IA] Impossible de joindre Ollama` | `nohup ollama serve > ~/ollama.log 2>&1 &` |
 | `Modèle introuvable` | `ollama pull llama3.2:1b` (ou le modèle de `.env`) |
 | `npm install` échoue sur node-pty | `sudo apt-get install -y build-essential python3` |
-| Écran noir / connexion impossible | Vérifie que `npm start` tourne et que le port 3000 est transféré |
-| Token refusé en boucle | Vérifie `.env` et redémarre le serveur après modification |
+| Écran noir / « Serveur injoignable » | Vérifie que `npm start` tourne et que le port 3000 est transféré |

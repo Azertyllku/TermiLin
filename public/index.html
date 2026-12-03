@@ -18,10 +18,71 @@
       padding: 8px;
       box-sizing: border-box;
     }
+    #login {
+      position: fixed;
+      inset: 0;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(13, 17, 23, 0.97);
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: #c9d1d9;
+    }
+    #login[hidden] { display: none; }
+    #login .card {
+      width: min(440px, 92vw);
+      box-sizing: border-box;
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 12px;
+      padding: 24px;
+    }
+    #login h1 { margin: 0 0 8px; font-size: 20px; }
+    #login p { margin: 0 0 16px; font-size: 14px; color: #8b949e; line-height: 1.4; }
+    #login code { background: #0d1117; padding: 1px 5px; border-radius: 4px; color: #c9d1d9; }
+    #login input[type="password"], #login input[type="text"] {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 10px 12px;
+      font-size: 15px;
+      font-family: Menlo, Consolas, "DejaVu Sans Mono", monospace;
+      background: #0d1117;
+      color: #c9d1d9;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      outline: none;
+    }
+    #login input:focus { border-color: #58a6ff; }
+    #login label { display: block; margin: 10px 0 14px; font-size: 13px; color: #8b949e; }
+    #login button {
+      width: 100%;
+      padding: 10px;
+      font-size: 15px;
+      color: #fff;
+      background: #238636;
+      border: 0;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    #login button:disabled { opacity: 0.6; cursor: default; }
+    #msg { margin-top: 14px; font-size: 13px; line-height: 1.4; min-height: 18px; color: #8b949e; }
+    #msg.error { color: #ff7b72; }
   </style>
 </head>
 <body>
   <div id="terminal"></div>
+
+  <div id="login" hidden>
+    <div class="card">
+      <h1>🔐 TermiLin</h1>
+      <p>Colle ici la valeur de <code>TERMINAL_TOKEN</code> (fichier <code>.env</code>, ou affichée par <code>npm run token</code>).</p>
+      <input id="tok" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Token d'accès" />
+      <label><input id="show" type="checkbox" /> Afficher le token</label>
+      <button id="go">Se connecter</button>
+      <div id="msg"></div>
+    </div>
+  </div>
 
   <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
@@ -54,58 +115,119 @@
       term.loadAddon(fitAddon);
       term.open(document.getElementById('terminal'));
       fitAddon.fit();
-      term.focus();
 
-      // ---------- Token d'accès ----------
-      // Optionnel : https://.../?token=XXXX (le token est retiré de l'URL aussitôt)
-      const urlToken = new URLSearchParams(location.search).get('token');
-      if (urlToken) {
-        sessionStorage.setItem('term_token', urlToken);
-        history.replaceState(null, '', location.pathname);
+      // ---------- Écran de connexion ----------
+      const login = document.getElementById('login');
+      const tokInput = document.getElementById('tok');
+      const showBox = document.getElementById('show');
+      const goBtn = document.getElementById('go');
+      const msg = document.getElementById('msg');
+
+      // Même nettoyage que le serveur : espaces, retours à la ligne, caractères invisibles, guillemets
+      function clean(s) {
+        return String(s || '')
+          .replace(/[\s\u200B-\u200D\u2060\uFEFF]+/g, '')
+          .replace(/^["'`]+|["'`]+$/g, '');
       }
 
-      function getToken() {
-        let token = sessionStorage.getItem('term_token');
-        if (!token) {
-          token = window.prompt("Token d'accès au terminal :") || '';
-          sessionStorage.setItem('term_token', token);
+      function setMsg(text, isError) {
+        msg.textContent = text || '';
+        msg.className = isError ? 'error' : '';
+      }
+
+      function showLogin(text, isError) {
+        login.hidden = false;
+        goBtn.disabled = false;
+        setMsg(text, isError);
+        tokInput.value = '';
+        tokInput.focus();
+      }
+
+      function hideLogin() {
+        login.hidden = true;
+        setMsg('', false);
+        term.focus();
+      }
+
+      function explain(d) {
+        d = d || {};
+        if (d.reason === 'empty') {
+          return 'Aucun token reçu par le serveur : colle-le dans le champ.';
         }
-        return token;
+        if (d.reason === 'length') {
+          return 'Longueur incorrecte : ' + d.received + ' caractères saisis, ' + d.expected +
+            ' attendus. Un caractère a probablement été perdu ou ajouté au copier-coller.';
+        }
+        return 'Token refusé : les ' + d.received + ' caractères saisis ne correspondent pas à ceux du serveur. ' +
+          'Regarde les lignes [token] et [auth] dans le terminal où tourne npm start, ' +
+          'et vérifie que le serveur a été redémarré après la dernière modification de .env.';
       }
 
       // ---------- Connexion WebSocket ----------
-      let authFailures = 0;
+      let currentToken = '';
       const socket = io({
-        auth: function (cb) { cb({ token: getToken() }); }
+        autoConnect: false,
+        auth: function (cb) { cb({ token: currentToken }); }
       });
 
+      function attempt(token) {
+        currentToken = clean(token);
+        if (!currentToken) {
+          showLogin('Saisis ton token.', true);
+          return;
+        }
+        goBtn.disabled = true;
+        setMsg('Connexion…', false);
+        socket.connect();
+      }
+
       socket.on('connect', function () {
-        authFailures = 0;
+        sessionStorage.setItem('term_token', currentToken);
+        hideLogin();
         fitAddon.fit();
         socket.emit('start', { cols: term.cols, rows: term.rows });
-        term.focus();
       });
 
       socket.on('output', function (data) { term.write(data); });
 
       socket.on('connect_error', function (err) {
+        goBtn.disabled = false;
         if (err.message === 'unauthorized') {
           sessionStorage.removeItem('term_token');
-          authFailures += 1;
-          if (authFailures >= 3) {
-            term.writeln('\r\n\x1b[31m✖ Trop de tokens invalides. Recharge la page (F5).\x1b[0m');
-            return;
-          }
-          term.writeln('\r\n\x1b[31m✖ Token invalide.\x1b[0m');
-          setTimeout(function () { socket.connect(); }, 300);
+          showLogin(explain(err.data), true);
         } else {
-          term.writeln('\r\n\x1b[33m[connexion impossible : ' + err.message + ']\x1b[0m');
+          const text = 'Serveur injoignable (' + err.message + '). Nouvelle tentative automatique…';
+          if (!login.hidden) {
+            setMsg(text, true);
+          } else {
+            term.writeln('\r\n\x1b[33m[' + text + ']\x1b[0m');
+          }
         }
       });
 
       socket.on('disconnect', function (reason) {
         term.writeln('\r\n\x1b[33m[déconnecté : ' + reason + ']\x1b[0m');
       });
+
+      // ---------- Formulaire de token ----------
+      goBtn.addEventListener('click', function () { attempt(tokInput.value); });
+      tokInput.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') attempt(tokInput.value);
+      });
+      showBox.addEventListener('change', function () {
+        tokInput.type = showBox.checked ? 'text' : 'password';
+      });
+
+      // Option : https://.../?token=XXXX (le token est retiré de l'URL aussitôt)
+      const urlToken = new URLSearchParams(location.search).get('token');
+      if (urlToken) history.replaceState(null, '', location.pathname);
+
+      const initial = clean(urlToken || sessionStorage.getItem('term_token') || '');
+      if (initial) {
+        attempt(initial);
+      } else {
+        showLogin('', false);
+      }
 
       // ---------- Clavier -> serveur ----------
       term.onData(function (data) {

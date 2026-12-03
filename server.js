@@ -1,20 +1,45 @@
 'use strict';
 
-require('dotenv').config();
-
 const path = require('path');
+const fs = require('fs');
 const http = require('http');
 const crypto = require('crypto');
+
+// Le fichier .env est lu depuis le dossier du projet (peu importe d'où on lance node)
+// et il est PRIORITAIRE sur d'éventuelles variables déjà présentes dans le shell
+// ou dans les secrets Codespaces (sinon un vieux TERMINAL_TOKEN pourrait l'emporter).
+const ENV_PATH = path.join(__dirname, '.env');
+const dotenvResult = require('dotenv').config({ path: ENV_PATH, override: true });
+
 const express = require('express');
 const { Server } = require('socket.io');
 const pty = require('node-pty');
+
+// ---------------------------------------------------------------------------
+// Utilitaires token
+// ---------------------------------------------------------------------------
+// Retire espaces, retours à la ligne, caractères invisibles (zero-width) et
+// guillemets autour du token. Appliqué côté serveur ET sur la saisie du navigateur,
+// pour qu'un copier-coller imparfait ne fasse pas échouer la connexion.
+function normalizeToken(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\s\u200B-\u200D\u2060\uFEFF]+/g, '').replace(/^["'`]+|["'`]+$/g, '');
+}
+
+const fingerprint = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 8);
+const mask = (s) => (s.length < 8 ? '*'.repeat(s.length) : `${s.slice(0, 3)}…${s.slice(-3)}`);
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 const PORT = parseInt(process.env.PORT, 10) || 3000;
 const HOST = '0.0.0.0'; // indispensable pour le proxy de GitHub Codespaces
-const TOKEN = process.env.TERMINAL_TOKEN;
+const RAW_TOKEN = process.env.TERMINAL_TOKEN;
+const TOKEN = normalizeToken(RAW_TOKEN);
+const TOKEN_FROM_ENV_FILE = Boolean(dotenvResult.parsed && dotenvResult.parsed.TERMINAL_TOKEN);
+const TOKEN_SOURCE = TOKEN_FROM_ENV_FILE
+  ? `fichier ${ENV_PATH}`
+  : "variable d'environnement du système (aucune ligne TERMINAL_TOKEN lue dans .env)";
 // 127.0.0.1 plutôt que "localhost" : évite les soucis de résolution IPv6 (::1)
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'llama3.2:1b';
@@ -27,10 +52,18 @@ const SYSTEM_PROMPT =
 
 if (!TOKEN || TOKEN.length < 12) {
   console.error(
-    '[ERREUR] La variable TERMINAL_TOKEN est absente ou trop courte (12 caractères minimum).\n' +
-      'Crée un fichier .env avec par exemple : TERMINAL_TOKEN=$(openssl rand -hex 24)'
+    '[ERREUR] TERMINAL_TOKEN est absent ou trop court (12 caractères minimum).\n' +
+      `  Fichier .env cherché ici : ${ENV_PATH} (${fs.existsSync(ENV_PATH) ? 'trouvé' : 'INTROUVABLE'})\n` +
+      '  Solution : lance  npm run token  (génère et écrit un token valide dans .env)'
   );
   process.exit(1);
+}
+
+if (typeof RAW_TOKEN === 'string' && RAW_TOKEN !== TOKEN) {
+  console.warn(
+    '[token] Attention : le token de .env contenait des espaces, guillemets ou caractères invisibles. ' +
+      'Ils ont été retirés automatiquement.'
+  );
 }
 
 // Codes couleur ANSI pour l'affichage dans Xterm.js
@@ -137,9 +170,22 @@ const io = new Server(server);
 
 // Authentification : le token doit être fourni à la connexion WebSocket
 io.use((socket, next) => {
-  const token = socket.handshake.auth && socket.handshake.auth.token;
-  if (tokenIsValid(token)) return next();
-  return next(new Error('unauthorized'));
+  const received = normalizeToken(socket.handshake.auth && socket.handshake.auth.token);
+
+  if (tokenIsValid(received)) return next();
+
+  const reason = received.length === 0 ? 'empty' : received.length !== TOKEN.length ? 'length' : 'mismatch';
+
+  // Diagnostic dans la console du serveur (visible uniquement par toi)
+  console.warn(
+    `[auth] refusé (${reason}) | reçu : ${received.length} car., forme ${mask(received)}, empreinte ${fingerprint(received)}` +
+      ` | attendu : ${TOKEN.length} car., forme ${mask(TOKEN)}, empreinte ${fingerprint(TOKEN)}`
+  );
+
+  const err = new Error('unauthorized');
+  err.data = { reason, received: received.length, expected: TOKEN.length };
+  // Petit délai pour ralentir d'éventuelles tentatives en rafale
+  setTimeout(() => next(err), 400);
 });
 
 io.on('connection', (socket) => {
@@ -288,7 +334,24 @@ io.on('connection', (socket) => {
   });
 });
 
+// Port déjà pris = très souvent un ANCIEN serveur encore actif, avec l'ANCIEN token
+server.on('error', (err) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(
+      `[ERREUR] Le port ${PORT} est déjà utilisé : un ancien serveur tourne sûrement encore (avec l'ancien token !).\n` +
+        '  Arrête-le avec :   pkill -f "node server.js"\n' +
+        '  puis relance :     npm start'
+    );
+  } else {
+    console.error(err);
+  }
+  process.exit(1);
+});
+
 server.listen(PORT, HOST, () => {
   console.log(`Terminal web prêt sur http://${HOST}:${PORT}`);
   console.log(`Modèle Ollama : ${OLLAMA_MODEL} (${OLLAMA_URL})`);
+  console.log(`[token] source : ${TOKEN_SOURCE}`);
+  console.log(`[token] ${TOKEN.length} caractères, forme ${mask(TOKEN)}, empreinte ${fingerprint(TOKEN)}`);
+  console.log('[token] Si le navigateur refuse ton token, compare avec les lignes [auth] affichées ici.');
 });
