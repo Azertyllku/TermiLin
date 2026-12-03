@@ -1,0 +1,13 @@
+{
+  "name": "TermiLin",
+  "image": "mcr.microsoft.com/devcontainers/universal:2-linux",
+  "forwardPorts": [3000],
+  "portsAttributes": {
+    "3000": {
+      "label": "TermiLin",
+      "onAutoForward": "notify"
+    }
+  },
+  "postCreateCommand": "bash scripts/setup-all.sh",
+  "postStartCommand": "bash scripts/start-all.sh"
+}

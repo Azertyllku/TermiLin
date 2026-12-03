@@ -1,10 +1,14 @@
 {
   "name": "web-terminal-ai",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Terminal Linux dans le navigateur avec agent IA Ollama intégré",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "setup": "bash scripts/setup-all.sh",
+    "up": "bash scripts/start-all.sh",
+    "stop": "bash scripts/stop.sh",
+    "restart": "bash scripts/stop.sh && bash scripts/start-all.sh",
     "token": "node scripts/gen-token.js",
     "test": "node --test"
   },

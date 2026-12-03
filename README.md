@@ -4,123 +4,90 @@ Un terminal Linux accessible depuis le navigateur, avec un **agent IA intégré*
 
 - Frontend : HTML5 + [Xterm.js](https://xtermjs.org/) (thème sombre, plein écran)
 - Backend : Node.js + Express + `node-pty` (`/bin/bash`) + Socket.io
-- IA : toute ligne qui commence par `ai ` est envoyée à Ollama (`/api/generate`) et la réponse s'affiche en streaming dans le terminal
+- IA : toute ligne qui commence par `ai ` est envoyée à Ollama et la réponse s'affiche en streaming
 - Sécurité : token obligatoire à la connexion WebSocket
+- **Démarrage automatique** : Ollama et TermiLin se lancent tout seuls à chaque ouverture du Codespace
+
+## Un vrai terminal Linux
+
+TermiLin ouvre un vrai `bash` dans le même conteneur que ton terminal VS Code : même utilisateur, mêmes fichiers, `sudo`, `apt`, `git`, `node`, `python3`, `vim`, `htop`... Toutes les commandes du terminal normal fonctionnent. Les outils courants qui manquent parfois dans le conteneur (`ip`, `ping`, `ifconfig`, `dig`, `traceroute`, `htop`, `tree`, `jq`, `rg`...) sont installés automatiquement par `scripts/setup-tools.sh`.
 
 ## Structure
 
 ```
 TermiLin/
-├── .env.example        # modèle de configuration (copier en .env)
-├── .gitignore
-├── package.json
-├── server.js           # PTY Bash, WebSocket, interception « ai », appel Ollama
-├── scripts/
-│   └── gen-token.js    # npm run token : génère un token valide dans .env
-└── public/
-    └── index.html      # interface Xterm.js + écran de connexion
+├── .devcontainer/devcontainer.json   # config Codespaces : installation + démarrage auto
+├── .env.example                      # modèle de configuration
+├── server.js                         # PTY Bash, WebSocket, token, interception « ai »
+├── lib/                              # suivi de la ligne tapée, filtre de la fonction ai
+├── shell/termilin.bashrc             # environnement du shell + fonction ai de secours
+├── public/index.html                 # interface Xterm.js + écran de connexion
+├── scripts/                          # installation, démarrage, arrêt, token
+└── test/                             # tests (npm test)
 ```
 
-## Installation (dans un Codespace)
+## Installation automatique (nouveau Codespace)
 
-### 1. Installer Ollama et un modèle léger
+Crée un Codespace sur ce dépôt : `.devcontainer/devcontainer.json` lance tout seul `scripts/setup-all.sh` (outils Linux, `npm install`, token, Ollama + modèle), puis `scripts/start-all.sh` à chaque démarrage. Ensuite, ouvre l'onglet **PORTS**, port **3000** (icône globe), et colle le token (`cat .env`).
+
+## Codespace déjà existant
 
 ```bash
-sudo apt-get update && sudo apt-get install -y zstd
-curl -fsSL https://ollama.com/install.sh | sh
-
-# Pas de systemd dans un Codespace : on lance Ollama en arrière-plan
-nohup ollama serve > ~/ollama.log 2>&1 &
-
-ollama pull llama3.2:1b
-ollama run llama3.2:1b "Dis bonjour en une phrase"   # test
+git pull
+npm run stop      # arrête un ancien serveur lancé avec npm start
+npm run setup     # outils Linux, dépendances, token (conservé s'il existe), Ollama
+npm run up        # lance Ollama et TermiLin en arrière-plan
 ```
 
-Le Codespace gratuit (2 cœurs, sans GPU) fait tourner `llama3.2:1b` correctement. Pour un autre modèle (`llama3.2`, `phi3`...), change `OLLAMA_MODEL` dans `.env` (plus lent).
+Le démarrage automatique sera pris en compte à la prochaine reconstruction du conteneur (palette de commandes → *Codespaces: Rebuild Container*). Une reconstruction réinstalle Ollama et retélécharge le modèle, automatiquement.
 
-### 2. Installer les dépendances Node.js
+## Commandes npm
 
-```bash
-npm install
-```
+| Commande | Effet |
+|---|---|
+| `npm run up` | démarre Ollama et TermiLin (arrière-plan), sans doublon |
+| `npm run stop` | arrête TermiLin (Ollama reste lancé) |
+| `npm run restart` | redémarre TermiLin (après un changement de `.env` par exemple) |
+| `npm run token` | génère un nouveau token dans `.env` (puis `npm run restart`) |
+| `npm run setup` | installation complète |
+| `npm start` | lance le serveur au premier plan (pour voir les logs en direct) |
+| `npm test` | lance les tests |
 
-`node-pty` se compile à l'installation. Si ça échoue : `sudo apt-get install -y build-essential python3`.
-
-### 3. Générer le token
-
-```bash
-npm run token
-```
-
-La commande écrit un token aléatoire (48 caractères) directement dans `.env` et l'affiche. Plus besoin de copier-coller depuis un fichier : tu n'as qu'à coller la valeur affichée dans le navigateur.
-
-Le serveur refuse de démarrer sans `TERMINAL_TOKEN` (12 caractères minimum).
-
-### 4. Lancer
-
-```bash
-npm start
-```
-
-Au démarrage, le serveur affiche la source du token, sa longueur et une empreinte :
-
-```
-[token] source : fichier /workspaces/TermiLin/.env
-[token] 48 caractères, forme 3fa…9c1, empreinte 1a2b3c4d
-```
-
-### 5. Ouvrir dans le navigateur (onglet « Ports »)
-
-1. Dans VS Code (Codespaces), ouvre l'onglet **PORTS**.
-2. Le port **3000** apparaît automatiquement (sinon : *Forward a Port* → `3000`).
-3. Laisse la visibilité sur **Private**. Ne mets **jamais** Public : ce terminal donne un accès complet au Codespace.
-4. Clique sur l'icône globe (*Open in Browser*) ou ouvre `https://<nom>-3000.app.github.dev`, puis colle ton token dans l'écran de connexion.
+Logs : `tail -f termilin.log` (serveur), `tail -f ~/ollama.log` (Ollama).
 
 ## Utilisation
 
 ```bash
 ls
 ip a
-cat package.json
+sudo apt update
 ai comment afficher mon adresse ip en linux ?
 ```
 
-La réponse de l'IA s'affiche en cyan, en streaming. **Ctrl+C** interrompt une réponse en cours.
+La réponse de l'IA s'affiche en cyan, en streaming. **Ctrl+C** interrompt une réponse en cours. La question peut être tapée ou collée.
 
 ## Le token est refusé ? Checklist
 
-L'écran de connexion indique la cause (longueur incorrecte, ou valeur différente), et le serveur affiche une ligne `[auth] refusé ...` avec les longueurs et empreintes reçues/attendues.
+L'écran de connexion indique la cause, et le serveur écrit une ligne `[auth] refusé ...` dans `termilin.log`.
 
-1. **Un ancien serveur tourne encore** (cause n°1). Il garde l'ancien token en mémoire. Au démarrage, `npm start` affiche alors `EADDRINUSE`. Arrête tout puis relance :
-   ```bash
-   pkill -f "node server.js"
-   npm start
-   ```
-2. **Le token a été régénéré sans redémarrer le serveur.** Après chaque `npm run token` ou modification de `.env`, il faut redémarrer (Ctrl+C puis `npm start`).
-3. **Plusieurs tokens générés.** Chaque exécution de `npm run token` en crée un nouveau : seul le dernier est valable. Utilise celui affiché par la dernière exécution (ou `cat .env`).
-4. **Copier-coller imparfait** (espace, retour à la ligne, caractère perdu). Les espaces, retours et caractères invisibles sont retirés automatiquement ; si la longueur est fausse, le message te le dit. Coche « Afficher le token » pour vérifier.
-5. **Un `TERMINAL_TOKEN` existe déjà dans l'environnement** (secret Codespaces, `export`...). Le fichier `.env` est désormais prioritaire, et `[token] source` indique d'où vient la valeur utilisée.
-6. **`.env` introuvable** (mauvais dossier, fichier non créé). Le serveur le dit au démarrage ; relance `npm run token` depuis le dossier du projet.
-7. **Token mis en cache dans l'onglet.** Il est effacé automatiquement dès qu'il est refusé ; sinon, ferme l'onglet et rouvre l'adresse du port.
-
-## Fonctionnement de l'interception
-
-- Les frappes sont transmises à Bash en direct, et le serveur reconstitue la ligne tapée.
-- À l'appui sur Entrée, si la ligne commence par `ai `, Bash reçoit Ctrl+U (la ligne est effacée sans être exécutée), Ollama est appelé en streaming et chaque morceau de texte est réinjecté dans Xterm.js.
-- Un Entrée final est envoyé à Bash pour afficher un nouveau prompt.
-
-## Limites connues
-
-- Si tu rappelles une ligne `ai ...` avec la flèche haut, ou utilises Tab / Ctrl+A / Ctrl+W, le suivi de ligne devient incertain : Bash exécute alors la ligne (`ai: command not found`). Retape-la.
-- Pas de mémoire de conversation : chaque `ai ...` est indépendant.
-- Un Codespace s'endort après environ 30 min d'inactivité : relance `nohup ollama serve > ~/ollama.log 2>&1 &` puis `npm start`.
-- Toute personne qui possède le token exécute des commandes sur ton Codespace : garde-le secret.
+1. **Ancien serveur encore actif** : `npm run restart`.
+2. **Token régénéré sans redémarrage** : après `npm run token`, fais `npm run restart`.
+3. **Plusieurs tokens générés** : seul le dernier est valable (`cat .env`).
+4. **Copier-coller imparfait** : espaces et caractères invisibles sont retirés automatiquement ; si la longueur est fausse, l'écran de connexion l'indique.
+5. **`TERMINAL_TOKEN` déjà défini ailleurs** : `.env` est prioritaire.
 
 ## Autres problèmes
 
 | Problème | Solution |
 |---|---|
-| `[Erreur IA] Impossible de joindre Ollama` | `nohup ollama serve > ~/ollama.log 2>&1 &` |
-| `Modèle introuvable` | `ollama pull llama3.2:1b` (ou le modèle de `.env`) |
+| `[Erreur IA] Impossible de joindre Ollama` | `npm run up` (relance Ollama), puis `tail ~/ollama.log` si ça persiste |
+| `Modèle introuvable` | `ollama pull llama3.2:1b` ou attendre la fin du téléchargement (`tail -f ~/ollama-pull.log`) |
+| `xhr poll error` dans le navigateur | le serveur ne tourne pas : `npm run up` |
+| `npm start` → `EADDRINUSE` | TermiLin tourne déjà en arrière-plan : `npm run restart` |
 | `npm install` échoue sur node-pty | `sudo apt-get install -y build-essential python3` |
-| Écran noir / « Serveur injoignable » | Vérifie que `npm start` tourne et que le port 3000 est transféré |
+
+## Limites connues
+
+- Pas de mémoire de conversation : chaque `ai ...` est indépendant.
+- Ligne `ai ...` rappelée par l'historique ou complétée avec Tab : la réponse arrive après une ligne de prompt supplémentaire ; une apostrophe ou un `?` dans la question peut gêner bash, mets-la entre guillemets.
+- Toute personne qui possède le token exécute des commandes sur ton Codespace : garde-le secret et le port en **Private**.
