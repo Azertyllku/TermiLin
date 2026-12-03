@@ -14,6 +14,8 @@ const dotenvResult = require('dotenv').config({ path: ENV_PATH, override: true }
 const express = require('express');
 const { Server } = require('socket.io');
 const pty = require('node-pty');
+const { LineTracker } = require('./lib/line-tracker');
+const { createOscFilter } = require('./lib/osc-filter');
 
 // ---------------------------------------------------------------------------
 // Utilitaires token
@@ -43,6 +45,9 @@ const TOKEN_SOURCE = TOKEN_FROM_ENV_FILE
 // 127.0.0.1 plutôt que "localhost" : évite les soucis de résolution IPv6 (::1)
 const OLLAMA_URL = process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
 const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'llama3.2:1b';
+
+// Fichier rc de bash qui définit la fonction de secours "ai" (voir shell/termilin.bashrc)
+const RCFILE = path.join(__dirname, 'shell', 'termilin.bashrc');
 
 const SYSTEM_PROMPT =
   'Tu es un assistant expert Linux intégré à un terminal. ' +
@@ -190,24 +195,15 @@ io.use((socket, next) => {
 
 io.on('connection', (socket) => {
   let term = null; // pseudo-terminal bash de cette connexion
-  let lineBuffer = ''; // ce que l'utilisateur est en train de taper
-  let dirty = false; // true si la ligne a été modifiée par flèches/Tab/Ctrl-x (suivi peu fiable)
   let aiAbort = null; // AbortController de la requête IA en cours
+  const tracker = new LineTracker(); // suit la ligne tapée (frappe, collage...)
 
   const toTerminal = (text) => socket.emit('output', text);
 
   // ----- Agent IA --------------------------------------------------------
-  async function runAI(line) {
-    const question = line.replace(/^ai\s+/, '').trim();
-    aiAbort = new AbortController();
+  // Affiche la réponse d'Ollama en streaming (aiAbort doit être défini avant l'appel)
+  async function streamAnswer(question) {
     const { signal } = aiAbort;
-
-    // On efface la ligne "ai ..." de la mémoire de bash (Ctrl+U) pour ne pas l'exécuter
-    term.write('\x15');
-    await sleep(60); // laisse bash finir de redessiner sa ligne
-
-    // On réaffiche la question, puis on stream la réponse
-    toTerminal(`${line}\r\n`);
     toTerminal(`${C.cyan}🤖 `);
 
     try {
@@ -227,19 +223,32 @@ io.on('connection', (socket) => {
     }
   }
 
-  // ----- Gestion de la touche Entrée -------------------------------------
-  function onEnter() {
-    const line = lineBuffer;
-    const wasDirty = dirty;
-    lineBuffer = '';
-    dirty = false;
+  // Cas normal : le serveur a intercepté la ligne "ai ..." avant que bash ne l'exécute
+  async function runAI(line) {
+    if (aiAbort || !term) return;
+    aiAbort = new AbortController();
 
-    if (!wasDirty && /^ai\s+\S/.test(line)) {
-      runAI(line); // pas de await : la boucle d'entrée s'arrête via aiAbort
-      return;
-    }
-    term.write('\r'); // commande normale : on laisse bash l'exécuter
+    // On efface la ligne "ai ..." de la mémoire de bash (Ctrl+U) pour ne pas l'exécuter
+    term.write('\x15');
+    await sleep(60); // laisse bash finir de redessiner sa ligne
+
+    // On réaffiche la question, puis on stream la réponse
+    toTerminal(`${line}\r\n`);
+    await streamAnswer(line.replace(/^ai\s+/, '').trim());
   }
+
+  // Filet de sécurité : bash a exécuté la fonction "ai" (historique, Tab...) et nous renvoie la question
+  async function runAIFromShell(question) {
+    if (aiAbort || !term) return;
+    aiAbort = new AbortController();
+    await sleep(80); // laisse le prompt s'afficher
+    toTerminal('\r\n');
+    await streamAnswer(question);
+  }
+
+  const oscFilter = createOscFilter((question) => {
+    runAIFromShell(question);
+  });
 
   // ----- Démarrage du PTY (le client envoie sa taille) -------------------
   socket.on('start', (size) => {
@@ -252,7 +261,9 @@ io.on('connection', (socket) => {
     const env = { ...process.env, TERM: 'xterm-256color', COLORTERM: 'truecolor' };
     delete env.TERMINAL_TOKEN;
 
-    term = pty.spawn('/bin/bash', [], {
+    const shellArgs = fs.existsSync(RCFILE) ? ['--rcfile', RCFILE] : [];
+
+    term = pty.spawn('/bin/bash', shellArgs, {
       name: 'xterm-256color',
       cols,
       rows,
@@ -260,7 +271,10 @@ io.on('connection', (socket) => {
       env,
     });
 
-    term.onData((data) => toTerminal(data));
+    term.onData((data) => {
+      const visible = oscFilter(data); // retire la séquence privée de la fonction "ai"
+      if (visible) toTerminal(visible);
+    });
     term.onExit(({ exitCode }) => {
       toTerminal(`\r\n${C.yellow}[shell terminé, code ${exitCode}]${C.reset}\r\n`);
       term = null;
@@ -278,38 +292,9 @@ io.on('connection', (socket) => {
       return;
     }
 
-    // Séquences d'échappement (flèches, Home, Fin...) : on transmet, mais le suivi de ligne devient incertain
-    if (data.startsWith('\x1b')) {
-      term.write(data);
-      dirty = true;
-      return;
-    }
-
-    for (const ch of data) {
-      if (ch === '\r') {
-        onEnter();
-        if (aiAbort) break; // une requête IA vient de démarrer : on ignore le reste du collage
-        continue;
-      }
-
-      const code = ch.codePointAt(0);
-
-      if (ch === '\x7f' || ch === '\b') {
-        // Retour arrière
-        lineBuffer = Array.from(lineBuffer).slice(0, -1).join('');
-      } else if (ch === '\x03' || ch === '\x15') {
-        // Ctrl+C / Ctrl+U : la ligne est annulée
-        lineBuffer = '';
-        dirty = false;
-      } else if (code < 0x20 || code === 0x7f) {
-        // Tab, Ctrl+A, Ctrl+W, etc. : bash modifie la ligne d'une façon qu'on ne suit pas
-        dirty = true;
-      } else {
-        lineBuffer += ch; // caractère imprimable
-      }
-
-      term.write(ch);
-    }
+    const { forward, aiLine } = tracker.feed(data);
+    if (forward) term.write(forward);
+    if (aiLine) runAI(aiLine);
   });
 
   // ----- Redimensionnement -----------------------------------------------
