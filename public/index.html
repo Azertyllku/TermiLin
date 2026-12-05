@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Terminal Web + IA</title>
+  <title>TermiLin</title>
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css" />
   <style>
     html, body {
@@ -11,6 +11,8 @@
       height: 100%;
       background: #0d1117;
       overflow: hidden;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+      color: #c9d1d9;
     }
     #terminal {
       position: fixed;
@@ -18,7 +20,9 @@
       padding: 8px;
       box-sizing: border-box;
     }
-    #login {
+
+    /* Fenêtres (connexion, récupération de fichier) */
+    .overlay {
       position: fixed;
       inset: 0;
       z-index: 10;
@@ -26,11 +30,9 @@
       align-items: center;
       justify-content: center;
       background: rgba(13, 17, 23, 0.97);
-      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
-      color: #c9d1d9;
     }
-    #login[hidden] { display: none; }
-    #login .card {
+    .overlay[hidden] { display: none; }
+    .overlay .card {
       width: min(440px, 92vw);
       box-sizing: border-box;
       background: #161b22;
@@ -38,10 +40,10 @@
       border-radius: 12px;
       padding: 24px;
     }
-    #login h1 { margin: 0 0 8px; font-size: 20px; }
-    #login p { margin: 0 0 16px; font-size: 14px; color: #8b949e; line-height: 1.4; }
-    #login code { background: #0d1117; padding: 1px 5px; border-radius: 4px; color: #c9d1d9; }
-    #login input[type="password"], #login input[type="text"] {
+    .overlay h1 { margin: 0 0 8px; font-size: 20px; }
+    .overlay p { margin: 0 0 16px; font-size: 14px; color: #8b949e; line-height: 1.4; }
+    .overlay code { background: #0d1117; padding: 1px 5px; border-radius: 4px; color: #c9d1d9; }
+    .overlay input[type="password"], .overlay input[type="text"] {
       width: 100%;
       box-sizing: border-box;
       padding: 10px 12px;
@@ -53,10 +55,11 @@
       border-radius: 8px;
       outline: none;
     }
-    #login input:focus { border-color: #58a6ff; }
-    #login label { display: block; margin: 10px 0 14px; font-size: 13px; color: #8b949e; }
-    #login button {
-      width: 100%;
+    .overlay input:focus { border-color: #58a6ff; }
+    .overlay label { display: block; margin: 10px 0 14px; font-size: 13px; color: #8b949e; }
+    .overlay .row { display: flex; gap: 8px; margin-top: 14px; }
+    .overlay button {
+      flex: 1;
       padding: 10px;
       font-size: 15px;
       color: #fff;
@@ -65,22 +68,97 @@
       border-radius: 8px;
       cursor: pointer;
     }
-    #login button:disabled { opacity: 0.6; cursor: default; }
-    #msg { margin-top: 14px; font-size: 13px; line-height: 1.4; min-height: 18px; color: #8b949e; }
-    #msg.error { color: #ff7b72; }
+    .overlay button.secondary { background: #30363d; color: #c9d1d9; }
+    .overlay button:disabled { opacity: 0.6; cursor: default; }
+    .msg { margin-top: 14px; font-size: 13px; line-height: 1.4; min-height: 18px; color: #8b949e; }
+    .msg.error { color: #ff7b72; }
+
+    /* Barre d'outils fichiers */
+    #tools {
+      position: fixed;
+      top: 10px;
+      right: 16px;
+      z-index: 5;
+      display: none;
+      gap: 8px;
+    }
+    #tools.on { display: flex; }
+    #tools button {
+      font: 13px system-ui, sans-serif;
+      color: #c9d1d9;
+      background: rgba(33, 38, 45, 0.88);
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 6px 10px;
+      cursor: pointer;
+    }
+    #tools button:hover { border-color: #58a6ff; }
+
+    /* Zone de dépôt et notifications */
+    #drop {
+      position: fixed;
+      inset: 0;
+      z-index: 8;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      box-sizing: border-box;
+      border: 3px dashed #58a6ff;
+      background: rgba(13, 17, 23, 0.88);
+      color: #58a6ff;
+      font-size: 20px;
+    }
+    #toast {
+      position: fixed;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 20;
+      display: none;
+      max-width: min(600px, 92vw);
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 14px;
+      background: #161b22;
+      border: 1px solid #30363d;
+      color: #c9d1d9;
+      word-break: break-all;
+    }
+    #toast.err { border-color: #ff7b72; color: #ff7b72; }
   </style>
 </head>
 <body>
   <div id="terminal"></div>
 
-  <div id="login" hidden>
+  <div id="tools">
+    <button id="btnUp" title="Envoyer des fichiers de ton ordinateur vers le Codespace">⬆ Envoyer</button>
+    <button id="btnDown" title="Récupérer un fichier du Codespace sur ton ordinateur">⬇ Récupérer</button>
+  </div>
+  <input id="file" type="file" multiple hidden />
+  <div id="drop">Dépose tes fichiers ici pour les envoyer vers le Codespace</div>
+  <div id="toast"></div>
+
+  <div id="login" class="overlay" hidden>
     <div class="card">
       <h1>🔐 TermiLin</h1>
       <p>Colle ici la valeur de <code>TERMINAL_TOKEN</code> (fichier <code>.env</code>, ou affichée par <code>npm run token</code>).</p>
       <input id="tok" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Token d'accès" />
       <label><input id="show" type="checkbox" /> Afficher le token</label>
-      <button id="go">Se connecter</button>
-      <div id="msg"></div>
+      <div class="row"><button id="go">Se connecter</button></div>
+      <div id="msg" class="msg"></div>
+    </div>
+  </div>
+
+  <div id="dl" class="overlay" hidden>
+    <div class="card">
+      <h1>⬇ Récupérer un fichier</h1>
+      <p>Chemin du fichier dans le Codespace : absolu (<code>/workspaces/TermiLin/server.js</code>), relatif (<code>package.json</code>) ou avec <code>~</code> (<code>~/uploads/photo.png</code>). Pour un dossier, crée d'abord une archive : <code>zip -r dossier.zip dossier</code>.</p>
+      <input id="dlPath" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="~/uploads/mon-fichier.png" />
+      <div class="row">
+        <button id="dlGo">Récupérer</button>
+        <button id="dlClose" class="secondary">Fermer</button>
+      </div>
+      <div id="dlMsg" class="msg"></div>
     </div>
   </div>
 
@@ -116,12 +194,21 @@
       term.open(document.getElementById('terminal'));
       fitAddon.fit();
 
-      // ---------- Écran de connexion ----------
+      // ---------- Éléments ----------
       const login = document.getElementById('login');
       const tokInput = document.getElementById('tok');
       const showBox = document.getElementById('show');
       const goBtn = document.getElementById('go');
       const msg = document.getElementById('msg');
+      const tools = document.getElementById('tools');
+      const fileInput = document.getElementById('file');
+      const dropZone = document.getElementById('drop');
+      const toastEl = document.getElementById('toast');
+      const dlBox = document.getElementById('dl');
+      const dlPath = document.getElementById('dlPath');
+      const dlGo = document.getElementById('dlGo');
+      const dlClose = document.getElementById('dlClose');
+      const dlMsg = document.getElementById('dlMsg');
 
       // Même nettoyage que le serveur : espaces, retours à la ligne, caractères invisibles, guillemets
       function clean(s) {
@@ -130,22 +217,23 @@
           .replace(/^["'`]+|["'`]+$/g, '');
       }
 
-      function setMsg(text, isError) {
-        msg.textContent = text || '';
-        msg.className = isError ? 'error' : '';
+      function setMsg(el, text, isError) {
+        el.textContent = text || '';
+        el.className = 'msg' + (isError ? ' error' : '');
       }
 
       function showLogin(text, isError) {
+        tools.classList.remove('on');
         login.hidden = false;
         goBtn.disabled = false;
-        setMsg(text, isError);
+        setMsg(msg, text, isError);
         tokInput.value = '';
         tokInput.focus();
       }
 
       function hideLogin() {
         login.hidden = true;
-        setMsg('', false);
+        setMsg(msg, '', false);
         term.focus();
       }
 
@@ -159,8 +247,24 @@
             ' attendus. Un caractère a probablement été perdu ou ajouté au copier-coller.';
         }
         return 'Token refusé : les ' + d.received + ' caractères saisis ne correspondent pas à ceux du serveur. ' +
-          'Regarde les lignes [token] et [auth] dans le terminal où tourne npm start, ' +
+          'Regarde les lignes [token] et [auth] dans termilin.log (ou le terminal où tourne npm start), ' +
           'et vérifie que le serveur a été redémarré après la dernière modification de .env.';
+      }
+
+      // ---------- Notifications ----------
+      let toastTimer = null;
+      function toast(text, isError) {
+        toastEl.textContent = text;
+        toastEl.className = isError ? 'err' : '';
+        toastEl.style.display = 'block';
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { toastEl.style.display = 'none'; }, isError ? 8000 : 5000);
+      }
+
+      function formatSize(bytes) {
+        if (bytes < 1024) return bytes + ' o';
+        if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' Ko';
+        return (bytes / (1024 * 1024)).toFixed(1) + ' Mo';
       }
 
       // ---------- Connexion WebSocket ----------
@@ -177,13 +281,14 @@
           return;
         }
         goBtn.disabled = true;
-        setMsg('Connexion…', false);
+        setMsg(msg, 'Connexion…', false);
         socket.connect();
       }
 
       socket.on('connect', function () {
         sessionStorage.setItem('term_token', currentToken);
         hideLogin();
+        tools.classList.add('on');
         fitAddon.fit();
         socket.emit('start', { cols: term.cols, rows: term.rows });
       });
@@ -198,7 +303,7 @@
         } else {
           const text = 'Serveur injoignable (' + err.message + '). Nouvelle tentative automatique…';
           if (!login.hidden) {
-            setMsg(text, true);
+            setMsg(msg, text, true);
           } else {
             term.writeln('\r\n\x1b[33m[' + text + ']\x1b[0m');
           }
@@ -206,6 +311,7 @@
       });
 
       socket.on('disconnect', function (reason) {
+        tools.classList.remove('on');
         term.writeln('\r\n\x1b[33m[déconnecté : ' + reason + ']\x1b[0m');
       });
 
@@ -218,6 +324,146 @@
         tokInput.type = showBox.checked ? 'text' : 'password';
       });
 
+      // ---------- Envoi de fichiers (navigateur -> Codespace) ----------
+      async function uploadFile(file) {
+        const res = await fetch('/api/upload?name=' + encodeURIComponent(file.name), {
+          method: 'POST',
+          headers: {
+            'Authorization': 'Bearer ' + currentToken,
+            'Content-Type': 'application/octet-stream'
+          },
+          body: file
+        });
+        let data = {};
+        try { data = await res.json(); } catch (_) { /* réponse non JSON */ }
+        if (res.status === 401) throw new Error('session expirée, recharge la page');
+        if (!res.ok) throw new Error(data.error || ('erreur ' + res.status));
+        return data;
+      }
+
+      async function uploadFiles(list) {
+        const files = Array.prototype.slice.call(list);
+        for (let i = 0; i < files.length; i += 1) {
+          const file = files[i];
+          try {
+            toast('Envoi de ' + file.name + ' (' + formatSize(file.size) + ')…', false);
+            const data = await uploadFile(file);
+            toast('✔ ' + data.name + ' envoyé (' + formatSize(data.size) + ') → ' + data.path, false);
+          } catch (err) {
+            toast('✖ ' + file.name + ' : ' + err.message, true);
+          }
+        }
+        term.focus();
+      }
+
+      document.getElementById('btnUp').addEventListener('click', function () { fileInput.click(); });
+      fileInput.addEventListener('change', function () {
+        if (fileInput.files && fileInput.files.length) uploadFiles(fileInput.files);
+        fileInput.value = '';
+      });
+
+      // Glisser-déposer sur la page
+      function hasFiles(e) {
+        return e.dataTransfer && Array.prototype.indexOf.call(e.dataTransfer.types || [], 'Files') !== -1;
+      }
+      window.addEventListener('dragenter', function (e) {
+        if (!socket.connected || !hasFiles(e)) return;
+        e.preventDefault();
+        dropZone.style.display = 'flex';
+      });
+      window.addEventListener('dragover', function (e) {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        if (socket.connected) dropZone.style.display = 'flex';
+      });
+      window.addEventListener('dragleave', function (e) {
+        if (e.relatedTarget === null) dropZone.style.display = 'none';
+      });
+      window.addEventListener('drop', function (e) {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        dropZone.style.display = 'none';
+        if (socket.connected && e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files);
+      });
+
+      // ---------- Récupération de fichiers (Codespace -> navigateur) ----------
+      function fileNameFrom(header, requested) {
+        if (header) {
+          const star = /filename\*=UTF-8''([^;]+)/i.exec(header);
+          if (star) {
+            try { return decodeURIComponent(star[1]); } catch (_) { /* on essaie la suite */ }
+          }
+          const plain = /filename="([^"]+)"/i.exec(header);
+          if (plain) return plain[1];
+        }
+        return requested.split('/').pop() || 'fichier';
+      }
+
+      async function downloadPath(requested) {
+        const res = await fetch('/api/download?path=' + encodeURIComponent(requested), {
+          headers: { 'Authorization': 'Bearer ' + currentToken }
+        });
+        if (!res.ok) {
+          let text = 'erreur ' + res.status;
+          try {
+            const data = await res.json();
+            if (data.error) text = data.error;
+          } catch (_) { /* réponse non JSON */ }
+          if (res.status === 401) text = 'session expirée, recharge la page';
+          throw new Error(text);
+        }
+        const blob = await res.blob();
+        const name = fileNameFrom(res.headers.get('Content-Disposition'), requested);
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = name;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(function () { URL.revokeObjectURL(link.href); }, 10000);
+        return name;
+      }
+
+      function openDownloadBox() {
+        dlBox.hidden = false;
+        dlGo.disabled = false;
+        setMsg(dlMsg, '', false);
+        dlPath.focus();
+        dlPath.select();
+      }
+
+      function closeDownloadBox() {
+        dlBox.hidden = true;
+        term.focus();
+      }
+
+      async function submitDownload() {
+        const requested = dlPath.value.trim();
+        if (!requested) {
+          setMsg(dlMsg, 'Indique le chemin du fichier.', true);
+          return;
+        }
+        dlGo.disabled = true;
+        setMsg(dlMsg, 'Téléchargement…', false);
+        try {
+          const name = await downloadPath(requested);
+          closeDownloadBox();
+          toast('✔ ' + name + ' récupéré (dossier Téléchargements de ton navigateur)', false);
+        } catch (err) {
+          dlGo.disabled = false;
+          setMsg(dlMsg, '✖ ' + err.message, true);
+        }
+      }
+
+      document.getElementById('btnDown').addEventListener('click', openDownloadBox);
+      dlGo.addEventListener('click', submitDownload);
+      dlClose.addEventListener('click', closeDownloadBox);
+      dlPath.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') submitDownload();
+        if (e.key === 'Escape') closeDownloadBox();
+      });
+
+      // ---------- Démarrage ----------
       // Option : https://.../?token=XXXX (le token est retiré de l'URL aussitôt)
       const urlToken = new URLSearchParams(location.search).get('token');
       if (urlToken) history.replaceState(null, '', location.pathname);
