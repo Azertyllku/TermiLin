@@ -5,6 +5,7 @@ const fs = require('fs');
 const http = require('http');
 const crypto = require('crypto');
 const os = require('os');
+const { execFile } = require('child_process');
 
 // Le fichier .env est lu depuis le dossier du projet (peu importe d'où on lance node)
 // et il est PRIORITAIRE sur d'éventuelles variables déjà présentes dans le shell
@@ -19,6 +20,8 @@ const { LineTracker } = require('./lib/line-tracker');
 const { createOscFilter } = require('./lib/osc-filter');
 const { normalizeQuestion, parseExecRequest, sanitizeCommand, assessCommand, parsePlan } = require('./lib/linuxia');
 const { createFileHandlers } = require('./lib/files');
+const { createAltScreenTracker } = require('./lib/altscreen');
+const { parseIaCommand, findAgent, launchCommand, describeAgents, shellQuote } = require('./lib/ia');
 
 // ---------------------------------------------------------------------------
 // Utilitaires token
@@ -51,6 +54,7 @@ const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'llama3.2:1b';
 
 // Fichier rc de bash qui définit la fonction de secours "ai" (voir shell/termilin.bashrc)
 const RCFILE = path.join(__dirname, 'shell', 'termilin.bashrc');
+const INSTALL_OPENCODE_SCRIPT = path.join(__dirname, 'scripts', 'setup-opencode.sh');
 
 // LinuxIA : exécution de commandes demandée à l'IA (ai exécute 'ip')
 //   LINUXIA_EXEC=on|off         (défaut : on)
@@ -100,6 +104,8 @@ const C = {
   cyan: '\x1b[36m',
   red: '\x1b[31m',
   yellow: '\x1b[33m',
+  green: '\x1b[32m',
+  dim: '\x1b[2m',
 };
 
 // ---------------------------------------------------------------------------
@@ -236,6 +242,28 @@ async function planCommand(request, signal) {
   return parsePlan(data.response);
 }
 
+// Exécute un petit script dans un shell interactif : même PATH que dans TermiLin (rc + profils)
+function shellOutput(script, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    const env = { ...process.env };
+    delete env.TERMINAL_TOKEN;
+    const args = fs.existsSync(RCFILE) ? ['--rcfile', RCFILE, '-ic', script] : ['-ic', script];
+    execFile('/bin/bash', args, { timeout: timeoutMs, env, maxBuffer: 1024 * 1024 }, (_err, stdout) => {
+      resolve(String(stdout || ''));
+    });
+  });
+}
+
+// Quels programmes d'IA sont installés ?
+async function detectInstalled() {
+  const out = await shellOutput(
+    'for c in opencode ollama; do if command -v "$c" >/dev/null 2>&1; then echo "$c=1"; else echo "$c=0"; fi; done'
+  );
+  const installed = { opencode: false, ollama: false };
+  for (const match of out.matchAll(/^(opencode|ollama)=([01])\s*$/gm)) installed[match[1]] = match[2] === '1';
+  return installed;
+}
+
 // ---------------------------------------------------------------------------
 // Serveur HTTP + WebSocket
 // ---------------------------------------------------------------------------
@@ -285,6 +313,8 @@ io.on('connection', (socket) => {
   let term = null; // pseudo-terminal bash de cette connexion
   let aiAbort = null; // AbortController de la requête IA en cours
   let pendingConfirm = null; // commande proposée par LinuxIA en attente de ta réponse [o/N]
+  let pendingMenu = null; // menu /ia choose en attente du numéro choisi
+  const altScreen = createAltScreenTracker(); // application plein écran active (vim, htop, OpenCode...)
   const tracker = new LineTracker(); // suit la ligne tapée (frappe, collage...)
 
   const toTerminal = (text) => socket.emit('output', text);
@@ -409,6 +439,121 @@ io.on('connection', (socket) => {
     await handleQuestion(line.replace(/^ai\s+/, ''));
   }
 
+  // ----- /ia : choisir et lancer une IA ----------------------------------
+  const info = (text) => toTerminal(`${C.cyan}🤖 TermiLin ▸ ${text}${C.reset}\r\n`);
+  const problem = (text) => toTerminal(`${C.red}🤖 TermiLin ▸ ${text}${C.reset}\r\n`);
+
+  function showAgents(installed) {
+    for (const row of describeAgents(installed)) {
+      const state = row.ready ? `${C.green}✔ prêt${C.reset}` : `${C.yellow}✖ non installé${C.reset}`;
+      toTerminal(`  ${C.cyan}${row.n})${C.reset} ${row.label}  ${state}\r\n`);
+      toTerminal(`     ${C.dim}${row.description}${C.reset}\r\n`);
+    }
+  }
+
+  // Lance l'IA choisie (aiAbort doit être défini : l'entrée est bloquée jusqu'à la fin)
+  async function launchAgent(agent, knownInstalled) {
+    if (agent.kind === 'builtin') {
+      info("LinuxIA est déjà active : tape  ai ta question  ou  ai exécute 'ip'");
+      return endAI({ prompt: true });
+    }
+    const installed = knownInstalled || (await detectInstalled());
+    if (agent.requires && !installed[agent.requires]) {
+      problem(
+        agent.requires === 'opencode'
+          ? `${agent.label} n'est pas installé : tape  /ia install`
+          : `${agent.label} n'est pas installé : lance  npm run setup`
+      );
+      return endAI({ prompt: true });
+    }
+    const command = launchCommand(agent, { model: OLLAMA_MODEL });
+    info(`lancement de ${agent.label} : ${command}`);
+    endAI({ prompt: false });
+    typeIntoShell(command);
+    return undefined;
+  }
+
+  async function iaAction(action, arg) {
+    if (action === 'help') {
+      info('commandes /ia :');
+      toTerminal(
+        [
+          '  /ia choose       choisir une IA dans une liste',
+          '  /ia list         voir les IA disponibles et leur état',
+          '  /ia <nom>        lancer directement : linuxia, opencode, plan, sous-agents, ollama',
+          '  /ia status       version d\'OpenCode, état d\'Ollama',
+          '  /ia install      installer OpenCode (agent de code)',
+        ].join('\r\n') + '\r\n'
+      );
+      return endAI({ prompt: true });
+    }
+
+    if (action === 'list' || action === 'choose') {
+      const installed = await detectInstalled();
+      info(action === 'choose' ? 'choisis une IA :' : 'IA disponibles :');
+      showAgents(installed);
+      if (action === 'list') {
+        toTerminal(`${C.dim}  Lancer : /ia <nom>   ou   /ia choose${C.reset}\r\n`);
+        return endAI({ prompt: true });
+      }
+      toTerminal(`${C.cyan}Numéro (une autre touche annule) : ${C.reset}`);
+      pendingMenu = { installed };
+      return endAI({ prompt: false });
+    }
+
+    if (action === 'status') {
+      const installed = await detectInstalled();
+      const version = installed.opencode
+        ? (await shellOutput('opencode --version 2>/dev/null | head -n1')).trim().split(/\r?\n/).pop()
+        : '';
+      let ollamaUp = false;
+      try {
+        ollamaUp = (await fetch(OLLAMA_URL, { signal: AbortSignal.timeout(2000) })).ok;
+      } catch (_) {
+        /* Ollama ne répond pas */
+      }
+      info('état :');
+      toTerminal(
+        [
+          `  LinuxIA   modèle ${OLLAMA_MODEL}, exécution de commandes : ${EXEC_MODE}, confirmation : ${CONFIRM_MODE}`,
+          `  Ollama    ${ollamaUp ? `${C.green}en marche${C.reset}` : `${C.yellow}ne répond pas (npm run up)${C.reset}`} (${OLLAMA_URL})`,
+          `  OpenCode  ${installed.opencode ? `${C.green}installé${C.reset} ${version}` : `${C.yellow}non installé${C.reset} (/ia install)`}`,
+        ].join('\r\n') + '\r\n'
+      );
+      return endAI({ prompt: true });
+    }
+
+    if (action === 'install') {
+      info("installation d'OpenCode…");
+      endAI({ prompt: false });
+      typeIntoShell(`bash ${shellQuote(INSTALL_OPENCODE_SCRIPT)}`);
+      return undefined;
+    }
+
+    // action === 'use'
+    const agent = findAgent(arg);
+    if (!agent) {
+      problem(`IA inconnue : « ${arg} ». Tape  /ia list  pour voir les IA disponibles.`);
+      return endAI({ prompt: true });
+    }
+    return launchAgent(agent, null);
+  }
+
+  async function runIa(line) {
+    if (aiAbort || !term) return;
+    aiAbort = new AbortController(); // bloque l'entrée pendant la préparation
+    term.write('\x15'); // efface la ligne /ia de la mémoire de bash
+    await sleep(60);
+    toTerminal(`${line}\r\n`);
+    try {
+      const { action, arg } = parseIaCommand(line);
+      await iaAction(action, arg);
+    } catch (err) {
+      problem(`erreur : ${describeError(err)}`);
+      endAI({ prompt: true });
+    }
+  }
+
   // Filet de sécurité : bash a exécuté la fonction "ai" (historique, Tab...) et nous renvoie la question
   async function runAIFromShell(question) {
     if (aiAbort || !term) return;
@@ -444,6 +589,9 @@ io.on('connection', (socket) => {
     });
 
     term.onData((data) => {
+      // Application plein écran (vim, htop, OpenCode...) : on ne suit plus la ligne tapée
+      const wasFullScreen = altScreen.active;
+      if (altScreen.feed(data) !== wasFullScreen) tracker.reset();
       const visible = oscFilter(data); // retire la séquence privée de la fonction "ai"
       if (visible) toTerminal(visible);
     });
@@ -479,9 +627,33 @@ io.on('connection', (socket) => {
       return;
     }
 
-    const { forward, aiLine } = tracker.feed(data);
+    // Menu /ia choose : un numéro lance l'IA, une autre touche annule
+    if (pendingMenu) {
+      const { installed } = pendingMenu;
+      pendingMenu = null;
+      const key = data.charAt(0);
+      const agent = /^[0-9]$/.test(key) ? findAgent(key) : null;
+      if (!agent) {
+        toTerminal(`\r\n${C.yellow}🤖 TermiLin ▸ annulé.${C.reset}\r\n`);
+        term.write('\r');
+        return;
+      }
+      toTerminal(`${key}\r\n`);
+      aiAbort = new AbortController();
+      launchAgent(agent, installed).catch(() => endAI({ prompt: true }));
+      return;
+    }
+
+    // Application plein écran : tout va directement à l'application
+    if (altScreen.active) {
+      term.write(data);
+      return;
+    }
+
+    const { forward, aiLine, iaLine } = tracker.feed(data);
     if (forward) term.write(forward);
-    if (aiLine) runAI(aiLine);
+    if (iaLine) runIa(iaLine);
+    else if (aiLine) runAI(aiLine);
   });
 
   // ----- Redimensionnement -----------------------------------------------
