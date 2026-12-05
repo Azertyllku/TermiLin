@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const crypto = require('crypto');
+const os = require('os');
 
 // Le fichier .env est lu depuis le dossier du projet (peu importe d'où on lance node)
 // et il est PRIORITAIRE sur d'éventuelles variables déjà présentes dans le shell
@@ -16,6 +17,8 @@ const { Server } = require('socket.io');
 const pty = require('node-pty');
 const { LineTracker } = require('./lib/line-tracker');
 const { createOscFilter } = require('./lib/osc-filter');
+const { normalizeQuestion, parseExecRequest, sanitizeCommand, assessCommand, parsePlan } = require('./lib/linuxia');
+const { createFileHandlers } = require('./lib/files');
 
 // ---------------------------------------------------------------------------
 // Utilitaires token
@@ -49,11 +52,31 @@ const OLLAMA_MODEL = process.env.OLLAMA_MODEL || 'llama3.2:1b';
 // Fichier rc de bash qui définit la fonction de secours "ai" (voir shell/termilin.bashrc)
 const RCFILE = path.join(__dirname, 'shell', 'termilin.bashrc');
 
+// LinuxIA : exécution de commandes demandée à l'IA (ai exécute 'ip')
+//   LINUXIA_EXEC=on|off         (défaut : on)
+//   LINUXIA_CONFIRM=auto|always (défaut : auto = seules les commandes saisies par toi, en lecture seule,
+//                                partent sans confirmation ; always = toujours demander)
+const EXEC_MODE = (process.env.LINUXIA_EXEC || 'on').trim().toLowerCase() === 'off' ? 'off' : 'on';
+const CONFIRM_MODE = (process.env.LINUXIA_CONFIRM || 'auto').trim().toLowerCase() === 'always' ? 'always' : 'auto';
+
+// Envoi / récupération de fichiers depuis la page
+const UPLOAD_DIR = process.env.UPLOAD_DIR ? path.resolve(process.env.UPLOAD_DIR) : path.join(os.homedir(), 'uploads');
+const MAX_UPLOAD_MB = Math.max(1, parseInt(process.env.MAX_UPLOAD_MB, 10) || 100);
+const MAX_DOWNLOAD_MB = Math.max(1, parseInt(process.env.MAX_DOWNLOAD_MB, 10) || 200);
+
 const SYSTEM_PROMPT =
-  'Tu es un assistant expert Linux intégré à un terminal. ' +
+  "Tu es LinuxIA, l'assistant IA du terminal TermiLin (Linux, bash). " +
   'Réponds en français, de façon courte et précise. ' +
   'Donne les commandes exactes à taper. ' +
+  "Tu peux aussi exécuter une commande à la place de l'utilisateur quand il écrit : ai exécute 'ip'. " +
   "N'utilise pas de Markdown (pas de ``` ni de **), uniquement du texte brut.";
+
+// Prompt du mode « plan » : le modèle transforme une demande en UNE commande (réponse JSON)
+const PLAN_PROMPT =
+  "Tu es LinuxIA, l'assistant du terminal TermiLin (Linux Debian/Ubuntu, bash). " +
+  "L'utilisateur décrit ce qu'il veut faire. Réponds UNIQUEMENT par un objet JSON avec deux champs : " +
+  '"command" = UNE seule commande bash sur une seule ligne (les pipes sont autorisés), sans sudo sauf si indispensable, jamais destructive ; ' +
+  '"explanation" = une phrase courte en français qui explique ce que fait la commande.';
 
 if (!TOKEN || TOKEN.length < 12) {
   console.error(
@@ -162,6 +185,57 @@ function describeError(err) {
   return err && err.message ? err.message : String(err);
 }
 
+// Le premier mot de la demande est-il une commande existante (dans le PATH du serveur) ?
+const SHELL_BUILTINS = new Set(['cd', 'echo', 'pwd', 'type', 'alias', 'history', 'export', 'set', 'unset', 'ulimit', 'umask', 'jobs', 'test']);
+
+function isCommandAvailable(token) {
+  if (!token) return false;
+  if (SHELL_BUILTINS.has(token)) return true;
+  const isExecutableFile = (file) => {
+    try {
+      return fs.statSync(file).isFile() && (fs.accessSync(file, fs.constants.X_OK), true);
+    } catch (_) {
+      return false;
+    }
+  };
+  if (token.includes('/')) return isExecutableFile(token);
+  return (process.env.PATH || '')
+    .split(path.delimiter)
+    .filter(Boolean)
+    .some((dir) => isExecutableFile(path.join(dir, token)));
+}
+
+/**
+ * Demande à Ollama de transformer une description en UNE commande (réponse JSON structurée).
+ * Retourne { command, explanation }.
+ */
+async function planCommand(request, signal) {
+  const res = await fetch(`${OLLAMA_URL}/api/generate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: OLLAMA_MODEL,
+      system: PLAN_PROMPT,
+      prompt: request,
+      stream: false,
+      format: {
+        type: 'object',
+        properties: { command: { type: 'string' }, explanation: { type: 'string' } },
+        required: ['command', 'explanation'],
+      },
+      options: { temperature: 0 },
+    }),
+    signal,
+  });
+
+  if (!res.ok) {
+    const details = await res.text().catch(() => '');
+    throw new Error(`Ollama a répondu ${res.status} : ${details.slice(0, 200)}`);
+  }
+  const data = await res.json();
+  return parsePlan(data.response);
+}
+
 // ---------------------------------------------------------------------------
 // Serveur HTTP + WebSocket
 // ---------------------------------------------------------------------------
@@ -169,6 +243,20 @@ const app = express();
 app.disable('x-powered-by');
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/healthz', (_req, res) => res.type('text').send('ok'));
+
+// Envoi / récupération de fichiers (même token que le terminal, en-tête Authorization: Bearer)
+const files = createFileHandlers({
+  uploadDir: UPLOAD_DIR,
+  maxUploadBytes: MAX_UPLOAD_MB * 1024 * 1024,
+  maxDownloadBytes: MAX_DOWNLOAD_MB * 1024 * 1024,
+  searchRoots: [os.homedir(), __dirname, UPLOAD_DIR],
+  authenticate: (req) => {
+    const match = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || '');
+    return tokenIsValid(normalizeToken(match ? match[1] : ''));
+  },
+});
+app.post('/api/upload', files.upload);
+app.get('/api/download', files.download);
 
 const server = http.createServer(app);
 const io = new Server(server);
@@ -196,6 +284,7 @@ io.use((socket, next) => {
 io.on('connection', (socket) => {
   let term = null; // pseudo-terminal bash de cette connexion
   let aiAbort = null; // AbortController de la requête IA en cours
+  let pendingConfirm = null; // commande proposée par LinuxIA en attente de ta réponse [o/N]
   const tracker = new LineTracker(); // suit la ligne tapée (frappe, collage...)
 
   const toTerminal = (text) => socket.emit('output', text);
@@ -204,7 +293,7 @@ io.on('connection', (socket) => {
   // Affiche la réponse d'Ollama en streaming (aiAbort doit être défini avant l'appel)
   async function streamAnswer(question) {
     const { signal } = aiAbort;
-    toTerminal(`${C.cyan}🤖 `);
+    toTerminal(`${C.cyan}🤖 LinuxIA ▸ `);
 
     try {
       await streamOllama(question, signal, (token) => {
@@ -223,6 +312,89 @@ io.on('connection', (socket) => {
     }
   }
 
+  // Écrit la commande dans le shell, comme si tu l'avais tapée (elle s'affiche et s'exécute normalement)
+  function typeIntoShell(command) {
+    if (term) term.write(`${command}\r`);
+  }
+
+  // Termine une action LinuxIA : on libère l'entrée et, si besoin, on réaffiche un prompt propre
+  function endAI({ prompt }) {
+    aiAbort = null;
+    if (prompt && term) term.write('\r');
+  }
+
+  // ai exécute 'ip' : commande directe, ou description que le modèle traduit en commande
+  async function runExec(request) {
+    const { signal } = aiAbort;
+    const say = (text) => toTerminal(`${C.cyan}🤖 LinuxIA ▸ ${text}${C.reset}\r\n`);
+    const warn = (text) => toTerminal(`${C.red}🤖 LinuxIA ▸ ${text}${C.reset}\r\n`);
+
+    try {
+      if (EXEC_MODE === 'off') {
+        warn("l'exécution de commandes est désactivée (LINUXIA_EXEC=off dans .env).");
+        return endAI({ prompt: true });
+      }
+      if (request.kind === 'empty') {
+        say("quelle commande dois-je exécuter ? Exemple : ai exécute 'ip a'");
+        return endAI({ prompt: true });
+      }
+
+      let command = request.command;
+      let explanation = '';
+      let fromUser = true;
+
+      if (request.kind === 'plan') {
+        say('je cherche la bonne commande…');
+        const plan = await planCommand(request.request, signal);
+        command = plan.command;
+        explanation = plan.explanation;
+        fromUser = false; // proposée par le modèle : confirmation obligatoire
+      }
+
+      const clean = sanitizeCommand(command);
+      if (!clean.ok) {
+        warn(`commande refusée : ${clean.reason}.`);
+        return endAI({ prompt: true });
+      }
+      command = clean.command;
+
+      const verdict = assessCommand(command);
+      if (verdict.level === 'blocked') {
+        warn(`commande refusée (${verdict.reason}) : ${command}`);
+        toTerminal(`${C.yellow}   Tu peux la taper toi-même dans le terminal si tu en es sûr.${C.reset}\r\n`);
+        return endAI({ prompt: true });
+      }
+
+      const needsConfirm = CONFIRM_MODE === 'always' || !fromUser || verdict.level === 'risky';
+      if (!needsConfirm) {
+        say("j'exécute :");
+        endAI({ prompt: false });
+        typeIntoShell(command);
+        return undefined;
+      }
+
+      if (explanation) say(explanation);
+      toTerminal(`${C.yellow}   ▶ ${command}${C.reset}\r\n`);
+      if (verdict.level === 'risky') toTerminal(`${C.yellow}   Attention : ${verdict.reason}.${C.reset}\r\n`);
+      toTerminal(`${C.cyan}Exécuter cette commande ? [o/N] ${C.reset}`);
+      pendingConfirm = { command };
+      endAI({ prompt: false });
+      return undefined;
+    } catch (err) {
+      if (signal.aborted) toTerminal(`${C.yellow}[interrompu]${C.reset}\r\n`);
+      else warn(`erreur : ${describeError(err)}`);
+      return endAI({ prompt: true });
+    }
+  }
+
+  // Une question : demande d'exécution (ai exécute 'ip') ou simple réponse en streaming
+  async function handleQuestion(rawQuestion) {
+    const question = normalizeQuestion(rawQuestion);
+    const request = parseExecRequest(question, isCommandAvailable);
+    if (request) await runExec(request);
+    else await streamAnswer(question);
+  }
+
   // Cas normal : le serveur a intercepté la ligne "ai ..." avant que bash ne l'exécute
   async function runAI(line) {
     if (aiAbort || !term) return;
@@ -234,7 +406,7 @@ io.on('connection', (socket) => {
 
     // On réaffiche la question, puis on stream la réponse
     toTerminal(`${line}\r\n`);
-    await streamAnswer(line.replace(/^ai\s+/, '').trim());
+    await handleQuestion(line.replace(/^ai\s+/, ''));
   }
 
   // Filet de sécurité : bash a exécuté la fonction "ai" (historique, Tab...) et nous renvoie la question
@@ -243,7 +415,7 @@ io.on('connection', (socket) => {
     aiAbort = new AbortController();
     await sleep(80); // laisse le prompt s'afficher
     toTerminal('\r\n');
-    await streamAnswer(question);
+    await handleQuestion(question);
   }
 
   const oscFilter = createOscFilter((question) => {
@@ -292,6 +464,21 @@ io.on('connection', (socket) => {
       return;
     }
 
+    // LinuxIA attend ta réponse [o/N] avant d'exécuter une commande
+    if (pendingConfirm) {
+      const { command } = pendingConfirm;
+      pendingConfirm = null;
+      const key = data.charAt(0);
+      if (key === 'o' || key === 'O' || key === 'y' || key === 'Y') {
+        toTerminal(`${key}\r\n`);
+        typeIntoShell(command);
+      } else {
+        toTerminal(`n\r\n${C.yellow}🤖 LinuxIA ▸ annulé.${C.reset}\r\n`);
+        if (term) term.write('\r');
+      }
+      return;
+    }
+
     const { forward, aiLine } = tracker.feed(data);
     if (forward) term.write(forward);
     if (aiLine) runAI(aiLine);
@@ -336,6 +523,8 @@ server.on('error', (err) => {
 server.listen(PORT, HOST, () => {
   console.log(`Terminal web prêt sur http://${HOST}:${PORT}`);
   console.log(`Modèle Ollama : ${OLLAMA_MODEL} (${OLLAMA_URL})`);
+  console.log(`[linuxia] exécution de commandes : ${EXEC_MODE}, confirmation : ${CONFIRM_MODE}`);
+  console.log(`[fichiers] envoi vers ${UPLOAD_DIR} (max ${MAX_UPLOAD_MB} Mo), récupération max ${MAX_DOWNLOAD_MB} Mo`);
   console.log(`[token] source : ${TOKEN_SOURCE}`);
   console.log(`[token] ${TOKEN.length} caractères, forme ${mask(TOKEN)}, empreinte ${fingerprint(TOKEN)}`);
   console.log('[token] Si le navigateur refuse ton token, compare avec les lignes [auth] affichées ici.');
